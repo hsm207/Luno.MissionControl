@@ -34,20 +34,49 @@ $ErrorActionPreference = "Stop"
 $OutputDir = "./aspire-output"
 $WebInternalPort = 8080
 $DashboardInternalPort = 18888
+$AppHostCsproj = "Luno.MissionControl.AppHost/Luno.MissionControl.AppHost.csproj"
+$ComposeProject = ""
+$AspireStateDir = ""
 
-function Purge-ExistingDeployments {
-    Write-Host "🧹 Purging existing environment..." -ForegroundColor Yellow
-
-    # Kill and remove any container with docker compose labels
-    $containers = docker ps -aq --filter "label=com.docker.compose.project"
-    if ($containers) {
-        $containers | ForEach-Object { docker rm -f $_ | Out-Null }
+# Aspire derives the Compose project name from the AppHost path hash:
+# aspire-env-<first 8 hex chars of SHA-256 of the lowercased AppHost .csproj path>
+function Resolve-ComposeProject {
+    if (-not (Test-Path $AppHostCsproj)) {
+        Write-Host "Error: AppHost project file not found: $AppHostCsproj" -ForegroundColor Red
+        exit 1
     }
 
-    # Prune unused networks created by compose
-    docker network prune -f --filter "label=com.docker.compose.project" 2>$null | Out-Null
+    $csprojPath = (Resolve-Path $AppHostCsproj).Path.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($csprojPath))
+    } finally {
+        $sha.Dispose()
+    }
+    $hash = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+    $hash8 = $hash.Substring(0, 8)
 
-    Start-Sleep -Seconds 1
+    $script:ComposeProject = "aspire-env-$hash8"
+    $script:AspireStateDir = Join-Path $HOME ".aspire/deployments/$($hash.ToUpperInvariant())"
+}
+
+function Purge-ExistingDeployments {
+    Write-Host "🧹 Purging existing environment (project: $ComposeProject)..." -ForegroundColor Yellow
+
+    # Only touch this AppHost's Compose project. Volumes are never removed.
+    if (Test-Path $AspireStateDir) {
+        $containers = docker ps -aq --filter "label=com.docker.compose.project=$ComposeProject"
+        if ($containers) {
+            $containers | ForEach-Object { docker rm -f $_ | Out-Null }
+        }
+
+        # Prune unused networks created by this compose project only
+        docker network prune -f --filter "label=com.docker.compose.project=$ComposeProject" 2>$null | Out-Null
+
+        Start-Sleep -Seconds 1
+    } else {
+        Write-Host "⚠️  No Aspire deployment state for $ComposeProject; skipping container purge." -ForegroundColor Yellow
+    }
 
     if (Test-Path $OutputDir) {
         Remove-Item -Recurse -Force $OutputDir
@@ -84,7 +113,7 @@ function Wait-ForContainerReady {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-        $running = docker ps --filter "label=com.docker.compose.service=$Service" --filter "status=running" --quiet
+        $running = docker ps --filter "label=com.docker.compose.project=$ComposeProject" --filter "label=com.docker.compose.service=$Service" --filter "status=running" --quiet
         if ($running) {
             Write-Host "Running!" -ForegroundColor Green
             return $true
@@ -102,7 +131,7 @@ function Get-ServiceUrl {
         [int]$ContainerPort
     )
 
-    $containerId = (docker ps --filter "label=com.docker.compose.service=$Service" --filter "status=running" --quiet | Select-Object -First 1)
+    $containerId = (docker ps --filter "label=com.docker.compose.project=$ComposeProject" --filter "label=com.docker.compose.service=$Service" --filter "status=running" --quiet | Select-Object -First 1)
     if (-not $containerId) {
         return ""
     }
@@ -116,7 +145,7 @@ function Get-ServiceUrl {
 }
 
 function Get-DashboardToken {
-    $containerId = (docker ps --filter "label=com.docker.compose.service=env-dashboard" --filter "status=running" --quiet | Select-Object -First 1)
+    $containerId = (docker ps --filter "label=com.docker.compose.project=$ComposeProject" --filter "label=com.docker.compose.service=env-dashboard" --filter "status=running" --quiet | Select-Object -First 1)
     if (-not $containerId) {
         return ""
     }
@@ -155,7 +184,7 @@ function Dump-DiagnosticLogs {
     Write-Host "📜 DUMPING LOGS FOR DIAGNOSTICS:" -ForegroundColor Yellow
     Write-Host ("-" * 60)
 
-    $names = docker ps -a --filter "label=com.docker.compose.project" --format "{{.Names}}"
+    $names = docker ps -a --filter "label=com.docker.compose.project=$ComposeProject" --format "{{.Names}}"
     foreach ($name in $names) {
         if (-not [string]::IsNullOrWhiteSpace($name)) {
             Write-Host "--- LOGS FOR $name ---" -ForegroundColor Cyan
@@ -167,6 +196,8 @@ function Dump-DiagnosticLogs {
 }
 
 # --- Main Execution ---
+Resolve-ComposeProject
+
 Write-Host "🚀 MISSION CONTROL: PRODUCTION DEPLOYMENT STARTING" -ForegroundColor Cyan
 Write-Host ("-" * 60)
 
