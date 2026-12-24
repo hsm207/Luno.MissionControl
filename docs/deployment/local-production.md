@@ -14,6 +14,18 @@ Runs the full stack locally via Docker Compose using Aspire's `deploy` pipeline.
 ./scripts/deploy.sh --id <LUNO_API_KEY_ID> --secret <LUNO_API_KEY_SECRET>
 ```
 
+## Stop the stack
+
+To stop and remove this app's containers and network, run from the repo root:
+
+```bash
+docker compose -p aspire-env-1c4b87ef --env-file aspire-output/.env.Production -f aspire-output/docker-compose.yaml down
+```
+
+- Use `aspire-output/.env.Production`, not `aspire-output/.env`. The `.env` file has an empty `WEBFRONTEND_PORT`, so Compose fails with `no port specified: <empty>`.
+- Do not add `-v`. That flag removes named volumes, including the database volume. Plain `down` keeps the volume.
+- Replace `aspire-env-1c4b87ef` with your own Compose project name if your path is different (see [Compose project and volume name](#compose-project-and-volume-name)).
+
 ## Prerequisites
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
