@@ -10,6 +10,8 @@ COMPOSE_FILE="$OUTPUT_DIR/docker-compose.yaml"
 
 WEB_INTERNAL_PORT=8080
 DASHBOARD_INTERNAL_PORT=18888
+APPHOST_CSPROJ="Luno.MissionControl.AppHost/Luno.MissionControl.AppHost.csproj"
+COMPOSE_PROJECT=""
 
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
@@ -26,6 +28,38 @@ show_help() {
     echo "Options:"
     echo "  --id      Luno API Key ID (Required)"
     echo "  --secret  Luno API Key Secret (Required)"
+}
+
+resolve_compose_project() {
+    local csproj_abs normalized hash hash8
+    if command -v cygpath >/dev/null 2>&1; then
+        csproj_abs=$(cygpath -w -a "$APPHOST_CSPROJ")
+    else
+        csproj_abs=$(realpath "$APPHOST_CSPROJ")
+    fi
+
+    if [ ! -f "$APPHOST_CSPROJ" ] || [ -z "$csproj_abs" ]; then
+        echo -e "${RED}Error: AppHost project file not found: $APPHOST_CSPROJ${NC}" >&2
+        exit 1
+    fi
+
+    # Aspire derives the Compose project name from the AppHost path hash:
+    # aspire-env-<first 8 hex chars of SHA-256 of the lowercased AppHost .csproj path>
+    normalized=$(printf '%s' "$csproj_abs" | tr '[:upper:]' '[:lower:]')
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash=$(printf '%s' "$normalized" | sha256sum | cut -d' ' -f1)
+    else
+        hash=$(printf '%s' "$normalized" | shasum -a 256 | cut -d' ' -f1)
+    fi
+
+    if [ -z "$hash" ]; then
+        echo -e "${RED}Error: cannot compute the AppHost path hash.${NC}" >&2
+        exit 1
+    fi
+
+    hash8=$(printf '%s' "$hash" | cut -c1-8)
+    COMPOSE_PROJECT="aspire-env-$hash8"
+    ASPIRE_STATE_DIR="$HOME/.aspire/deployments/$(printf '%s' "$hash" | tr '[:lower:]' '[:upper:]')"
 }
 
 parse_arguments() {
@@ -45,13 +79,16 @@ parse_arguments() {
 }
 
 purge_existing_deployments() {
-    echo -e "${YELLOW}🧹 Purging existing environment...${NC}"
+    echo -e "${YELLOW}🧹 Purging existing environment (project: $COMPOSE_PROJECT)...${NC}"
 
-    # Absolute Scour: Kill ANY container that belongs to a compose project or has our service names
-    docker ps -aq --filter "label=com.docker.compose.project" | xargs -r docker rm -f || true
-    docker network prune -f --filter "label=com.docker.compose.project" 2>/dev/null || true
-    
-    sleep 1
+    # Only touch this AppHost's Compose project. Volumes are never removed.
+    if [ -d "$ASPIRE_STATE_DIR" ]; then
+        docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" | xargs -r docker rm -f || true
+        docker network prune -f --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>/dev/null || true
+        sleep 1
+    else
+        echo -e "${YELLOW}⚠️  No Aspire deployment state for $COMPOSE_PROJECT; skipping container purge.${NC}"
+    fi
 
     rm -rf "$OUTPUT_DIR"
     mkdir -p "$OUTPUT_DIR"
@@ -79,7 +116,7 @@ wait_for_container_ready() {
     
     echo -ne "   ⏳ Waiting for '$service' container... "
     while [ $elapsed -lt $timeout ]; do
-        if docker ps --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | grep -q .; then
+        if docker ps --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | grep -q .; then
             echo -e "${GREEN}Running!${NC}"
             return 0
         fi
@@ -95,7 +132,7 @@ discover_service_url() {
     local container_port=$2
     local url=""
     
-    local container_id=$(docker ps --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | head -n 1)
+    local container_id=$(docker ps --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | head -n 1)
     
     if [ -n "$container_id" ]; then
         local host_port=$(docker port "$container_id" "$container_port" | grep -oE "[0-9]+$" | head -n 1)
@@ -107,7 +144,7 @@ discover_service_url() {
 
 discover_dashboard_token() {
     local service="env-dashboard"
-    local container_id=$(docker ps --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | head -n 1)
+    local container_id=$(docker ps --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$service" --filter "status=running" --quiet | head -n 1)
     
     if [ -n "$container_id" ]; then
         local token=$(docker logs "$container_id" 2>&1 | grep "login?t=" | tail -n 1 | grep -oE "t=[a-zA-Z0-9]+" | cut -d'=' -f2)
@@ -138,7 +175,7 @@ dump_diagnostic_logs() {
     echo -e "${RED}${BOLD}❌ MISSION CONTROL DEPLOYMENT FAILED HEALTH CHECKS!${NC}"
     echo -e "${YELLOW}📜 DUMPING LOGS FOR DIAGNOSTICS:${NC}"
     echo "------------------------------------------------------------"
-    docker ps -a --filter "label=com.docker.compose.project" --format '{{.Names}}' | xargs -I {} sh -c "echo '--- LOGS FOR {}: ---'; docker logs {}; echo ''"
+    docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --format '{{.Names}}' | xargs -I {} sh -c "echo '--- LOGS FOR {}: ---'; docker logs {}; echo ''"
     echo "------------------------------------------------------------"
 }
 
@@ -146,6 +183,7 @@ dump_diagnostic_logs() {
 
 main() {
     parse_arguments "$@"
+    resolve_compose_project
 
     echo -e "${CYAN}${BOLD}🚀 MISSION CONTROL: PRODUCTION DEPLOYMENT STARTING${NC}"
     echo "------------------------------------------------------------"
