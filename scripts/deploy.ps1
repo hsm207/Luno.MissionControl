@@ -71,7 +71,13 @@ function Purge-ExistingDeployments {
         }
 
         # Prune unused networks created by this compose project only
-        docker network prune -f --filter "label=com.docker.compose.project=$ComposeProject" 2>$null | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            docker network prune -f --filter "label=com.docker.compose.project=$ComposeProject" 2>$null | Out-Null
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
 
         Start-Sleep -Seconds 1
     } else {
@@ -136,9 +142,15 @@ function Get-ServiceUrl {
         return ""
     }
 
-    $port = docker inspect --format "{{(index (index .NetworkSettings.Ports `"$ContainerPort/tcp`") 0).HostPort}}" $containerId 2>$null
-    if ($port) {
-        return "http://localhost:$($port.Trim())"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $portLine = docker port $containerId "$ContainerPort/tcp" 2>$null | Select-Object -First 1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($portLine -and $portLine -match ':(\d+)\s*$') {
+        return "http://localhost:$($Matches[1])"
     }
 
     return ""
@@ -150,7 +162,13 @@ function Get-DashboardToken {
         return ""
     }
 
-    $logs = docker logs $containerId 2>&1
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $logs = docker logs $containerId 2>&1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     $tokenMatch = $logs | Select-String -Pattern 'login\?t=([a-zA-Z0-9]+)' | Select-Object -Last 1
 
     if ($tokenMatch -and $tokenMatch.Matches[0].Groups.Count -gt 1) {
